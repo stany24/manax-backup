@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use axum::Router;
@@ -16,6 +16,7 @@ use manax_backup::identity::{Identity, hex};
 use manax_backup::store::Store;
 use manax_backup::{routes, server};
 use manax_library::backup::{InventoryDto, PROTOCOL_VERSION, VERSION_HEADER};
+use manax_library::chrono::{DateTime, TimeDelta, Utc};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
@@ -26,15 +27,81 @@ struct Backup {
     folder: tempfile::TempDir,
     store: Arc<Store>,
     app: Router,
+    now: Arc<Mutex<DateTime<Utc>>>,
 }
 
 impl Backup {
     fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
         let storage = folder.path().join("storage");
-        let store = Arc::new(Store::open(&storage).unwrap());
+        let now = Arc::new(Mutex::new(date(DATE)));
+        let clock = now.clone();
+        let store = Arc::new(Store::open_with_clock(&storage, Box::new(move || *clock.lock().unwrap())).unwrap());
         let app = routes::router(store.clone(), KEY);
-        Self { folder, store, app }
+        Self {
+            folder,
+            store,
+            app,
+            now,
+        }
+    }
+
+    fn advance(&self, time: TimeDelta) {
+        *self.now.lock().unwrap() += time;
+    }
+
+    /// What is in `deleted`, oldest first: the path under its date, and the content.
+    fn deleted(&self) -> Vec<(String, Vec<u8>)> {
+        fn walk(folder: &Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        let root = self.folder.path().join("storage/deleted");
+        let mut found = Vec::new();
+        walk(&root, &mut found);
+        found.sort();
+        found
+            .into_iter()
+            .map(|path| {
+                let mut parts = path.strip_prefix(&root).unwrap().components();
+                parts.next();
+                (parts.as_path().to_str().unwrap().to_owned(), fs::read(&path).unwrap())
+            })
+            .collect()
+    }
+
+    async fn delete(&self, save_point: Option<i64>, path: &str) {
+        let uri = format!("/files?{}", name_query(save_point, path));
+        let status = self.call(Method::DELETE, &uri, Body::empty()).await.0;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    async fn snapshot(&self, taken: &str) {
+        let content = taken.as_bytes();
+        let uri = format!(
+            "/database?taken={taken}&size={}&sha256={}&offset=0",
+            content.len(),
+            sha256(content)
+        );
+        let status = self.call(Method::PUT, &uri, Body::from(taken.to_owned())).await.0;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    /// The dates of the snapshots held, which must be those on disk.
+    async fn snapshots(&self) -> Vec<String> {
+        let snapshots = self.inventory().await.snapshots;
+        let on_disk = fs::read_dir(self.folder.path().join("storage/snapshots")).unwrap();
+        assert_eq!(on_disk.count(), snapshots.len());
+        snapshots
+            .iter()
+            .map(|snapshot| snapshot.taken.format("%m-%d %H:%M").to_string())
+            .collect()
     }
 
     fn on_disk(&self, path: &str) -> Option<Vec<u8>> {
@@ -68,6 +135,10 @@ impl Backup {
         let uri = format!("/uploads/{}", sha256(content));
         String::from_utf8(self.call(Method::GET, &uri, Body::empty()).await.2).unwrap()
     }
+}
+
+fn date(text: &str) -> DateTime<Utc> {
+    manax_library::dto::date::parse(text).unwrap()
 }
 
 fn request(method: Method, uri: &str) -> axum::http::request::Builder {
@@ -307,6 +378,86 @@ async fn database_snapshots_and_retention_are_kept() {
         .unwrap();
     assert_eq!(backup.send(retention).await.0, StatusCode::NO_CONTENT);
     assert_eq!(backup.store.retention().unwrap(), Some(7));
+}
+
+#[tokio::test]
+async fn what_is_replaced_or_deleted_is_kept_under_its_date() {
+    let backup = Backup::new();
+    backup.put(Some(1), "Serie/1.cbz", b"first", 0).await;
+    backup.put(Some(1), "Serie/1.cbz", b"first", 0).await;
+    assert_eq!(backup.deleted(), []);
+    // Twice at the same time: neither takes the place of the other.
+    backup.put(Some(1), "Serie/1.cbz", b"second", 0).await;
+    backup.delete(Some(1), "Serie/1.cbz").await;
+    backup.put(None, "settings.json", b"old", 0).await;
+    backup.delete(None, "settings.json").await;
+
+    let kept = |path: &str, content: &str| (path.to_owned(), content.as_bytes().to_vec());
+    assert_eq!(
+        backup.deleted(),
+        [
+            kept("1/Serie/1.cbz", "first"),
+            kept("1/Serie/1.cbz", "second"),
+            kept("data/settings.json", "old"),
+        ]
+    );
+    let first = backup
+        .folder
+        .path()
+        .join("storage/deleted/20261216T102030.123456789Z/1/Serie/1.cbz");
+    let modified: DateTime<Utc> = fs::metadata(first).unwrap().modified().unwrap().into();
+    assert_eq!(modified, date(DATE));
+    assert!(backup.inventory().await.files.is_empty());
+}
+
+#[tokio::test]
+async fn deleted_files_are_purged_after_the_retention() {
+    for days in [None, Some(7)] {
+        let backup = Backup::new();
+        if let Some(days) = days {
+            backup.store.set_retention(days).unwrap();
+        }
+        backup.put(None, "a", b"a", 0).await;
+        backup.delete(None, "a").await;
+        backup.put(None, "kept", b"kept", 0).await;
+
+        backup.advance(TimeDelta::days(days.unwrap_or(30).into()));
+        backup.store.purge().unwrap();
+        assert_eq!(backup.deleted().len(), 1, "{days:?}");
+        backup.advance(TimeDelta::seconds(1));
+        backup.store.purge().unwrap();
+        assert_eq!(backup.deleted(), [], "{days:?}");
+        assert_eq!(backup.on_disk("files/data/kept").unwrap(), b"kept");
+    }
+}
+
+#[tokio::test]
+async fn snapshots_are_thinned_to_one_a_day_and_the_newest_is_never_purged() {
+    let backup = Backup::new();
+    for taken in [
+        "2026-11-01T12:00:00Z",
+        "2026-12-14T08:00:00Z",
+        "2026-12-14T09:00:00Z",
+        "2026-12-15T09:00:00Z",
+        "2026-12-15T11:00:00Z",
+        "2026-12-16T09:00:00Z",
+        "2026-12-16T10:00:00Z",
+    ] {
+        backup.snapshot(taken).await;
+    }
+    backup.store.purge().unwrap();
+    assert_eq!(
+        backup.snapshots().await,
+        ["12-16 10:00", "12-16 09:00", "12-15 11:00", "12-14 09:00"]
+    );
+
+    backup.advance(TimeDelta::days(1));
+    backup.store.purge().unwrap();
+    assert_eq!(backup.snapshots().await, ["12-16 10:00", "12-15 11:00", "12-14 09:00"]);
+
+    backup.advance(TimeDelta::days(90));
+    backup.store.purge().unwrap();
+    assert_eq!(backup.snapshots().await, ["12-16 10:00"]);
 }
 
 #[tokio::test]

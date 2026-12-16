@@ -1,10 +1,13 @@
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use manax_backup::config::Config;
 use manax_backup::identity::Identity;
 use manax_backup::store::Store;
 use manax_backup::{logging, routes, server};
+
+const PURGE_PERIOD: Duration = Duration::from_secs(60 * 60);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -45,9 +48,25 @@ async fn main() -> ExitCode {
         }
     };
     tracing::info!(listen = %config.listen, "listening");
-    let app = routes::router(Arc::new(store), &identity.key);
+    let store = Arc::new(store);
+    tokio::spawn(purge_periodically(store.clone()));
+    let app = routes::router(store, &identity.key);
     server::serve(listener, identity.tls, app, shutdown()).await;
     ExitCode::SUCCESS
+}
+
+/// At the start, then every [`PURGE_PERIOD`].
+async fn purge_periodically(store: Arc<Store>) {
+    let mut interval = tokio::time::interval(PURGE_PERIOD);
+    loop {
+        interval.tick().await;
+        let store = store.clone();
+        match tokio::task::spawn_blocking(move || store.purge()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(%error, "cannot purge"),
+            Err(error) => tracing::error!(%error, "purge stopped"),
+        }
+    }
 }
 
 async fn shutdown() {

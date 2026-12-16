@@ -1,7 +1,8 @@
 //! The copy on disk and its index:
 //!
 //! - `files/data/…` the main server's data folder, `files/{id}/…` its save points, both plain mirrors;
-//! - `snapshots/` the database snapshots;
+//! - `deleted/{when}/…` what was deleted or replaced, laid out as in `files/`, one file to each `{when}`;
+//! - `snapshots/{taken}.db` the database snapshots;
 //! - `partial/{sha256}` the sends that did not end;
 //! - `backup.db` the size, date and hash of each file held, so that the inventory reads none.
 //!
@@ -13,11 +14,12 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use diesel::prelude::*;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use manax_library::backup::{FileNameDto, HeldFileDto, InventoryDto, SnapshotDto};
-use manax_library::chrono::{DateTime, SecondsFormat, Utc};
+use manax_library::chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
 use manax_library::dto::date;
 use sha2::{Digest, Sha256};
 
@@ -26,6 +28,12 @@ use crate::identity::hex;
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!();
 /// `save_point` of the data folder in the index.
 const DATA: i64 = -1;
+/// Until the main server gives its own.
+const DEFAULT_RETENTION_DAYS: u32 = 30;
+/// How long every snapshot is kept, before one to a day is.
+const ALL_SNAPSHOTS: TimeDelta = TimeDelta::hours(24);
+/// How a date names what is in `deleted` and `snapshots`.
+const STAMP: &str = "%Y%m%dT%H%M%S%.9fZ";
 
 diesel::table! {
     files (save_point, path) {
@@ -62,8 +70,11 @@ pub enum StoreError {
     Date(#[from] manax_library::chrono::ParseError),
 }
 
+pub type Clock = Box<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
 pub struct Store {
     folder: PathBuf,
+    clock: Clock,
     /// Also held while a file and its row change together.
     index: Mutex<SqliteConnection>,
     sending: Mutex<HashSet<String>>,
@@ -102,7 +113,12 @@ fn timestamp(date: DateTime<Utc>) -> String {
 
 impl Store {
     pub fn open(folder: &Path) -> io::Result<Self> {
-        for name in ["files", "snapshots", "partial"] {
+        Self::open_with_clock(folder, Box::new(|| SystemTime::now().into()))
+    }
+
+    /// [`Store::open`] with the time that dates and purges what is deleted.
+    pub fn open_with_clock(folder: &Path, clock: Clock) -> io::Result<Self> {
+        for name in ["files", "deleted", "snapshots", "partial"] {
             fs::create_dir_all(folder.join(name))?;
         }
         let database = folder.join("backup.db");
@@ -113,6 +129,7 @@ impl Store {
         index.run_pending_migrations(MIGRATIONS).map_err(io::Error::other)?;
         Ok(Self {
             folder: folder.to_owned(),
+            clock,
             index: Mutex::new(index),
             sending: Mutex::default(),
         })
@@ -154,8 +171,7 @@ impl Store {
     }
 
     fn area(&self, save_point: Option<i64>) -> PathBuf {
-        let area = save_point.map_or_else(|| "data".to_owned(), |id| id.to_string());
-        self.folder.join("files").join(area)
+        self.folder.join("files").join(area_name(save_point))
     }
 
     /// `name` must have passed [`is_allowed`].
@@ -166,14 +182,29 @@ impl Store {
     }
 
     fn snapshot_file(&self, taken: DateTime<Utc>) -> PathBuf {
-        let name = taken.format("%Y%m%dT%H%M%S%.9fZ.db").to_string();
+        let name = format!("{}.db", taken.format(STAMP));
         self.folder.join("snapshots").join(name)
     }
 
-    /// Moves a verified send to its place. `file.name` must have passed [`is_allowed`].
+    /// Moves a verified send to its place, and what it replaces to `deleted`. `file.name` must have passed
+    /// [`is_allowed`].
     pub fn keep_file(&self, file: &HeldFileDto) -> Result<(), StoreError> {
         let mut index = lock(&self.index);
-        move_into(&self.partial(&file.sha256), &self.file_path(&file.name))?;
+        let partial = self.partial(&file.sha256);
+        // The date stays with the file once it is out of the index.
+        File::options()
+            .write(true)
+            .open(&partial)?
+            .set_modified(SystemTime::from(file.modified))?;
+        let row = files::table.find((file.name.save_point.unwrap_or(DATA), &file.name.path));
+        let held: Option<String> = row.select(files::sha256).first(&mut *index).optional()?;
+        let path = self.file_path(&file.name);
+        if held.as_ref() != Some(&file.sha256) && path.is_file() {
+            // Out of the index first: a stop before the new file is in place makes the main server send again.
+            diesel::delete(row).execute(&mut *index)?;
+            self.set_aside(&file.name)?;
+        }
+        move_into(&partial, &path)?;
         diesel::replace_into(files::table)
             .values((
                 files::save_point.eq(file.name.save_point.unwrap_or(DATA)),
@@ -216,25 +247,78 @@ impl Store {
         Ok((held > 0).then(|| self.snapshot_file(taken)))
     }
 
-    /// Deletes a file, and the folders it leaves empty. Nothing to do when it is not held.
+    /// Moves a file to `deleted`, and removes the folders it leaves empty. Nothing to do when it is not held.
     pub fn remove(&self, name: &FileNameDto) -> Result<(), StoreError> {
         let mut index = lock(&self.index);
         let row = files::table.find((name.save_point.unwrap_or(DATA), &name.path));
         if diesel::delete(row).execute(&mut *index)? == 0 {
             return Ok(());
         }
-        let path = self.file_path(name);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        if self.file_path(name).is_file() {
+            self.set_aside(name)?;
         }
+        let path = self.file_path(name);
         let area = self.area(name.save_point);
         for folder in path.ancestors().skip(1).take_while(|folder| *folder != area) {
             // Fails on the first that is not empty.
             if fs::remove_dir(folder).is_err() {
                 break;
             }
+        }
+        Ok(())
+    }
+
+    /// Moves a file of the mirror to `deleted`, under a date of its own. The index must be locked.
+    fn set_aside(&self, name: &FileNameDto) -> io::Result<()> {
+        let deleted = self.folder.join("deleted");
+        let mut when = (self.clock)();
+        let mut folder = deleted.join(when.format(STAMP).to_string());
+        while folder.exists() {
+            when += TimeDelta::nanoseconds(1);
+            folder = deleted.join(when.format(STAMP).to_string());
+        }
+        let mut to = folder.join(area_name(name.save_point));
+        to.extend(name.path.split('/'));
+        move_into(&self.file_path(name), &to)
+    }
+
+    /// Drops what the retention no longer keeps: deleted files older than it, and snapshots, of which all are kept for
+    /// a day, then the last of each day. The newest snapshot is always kept.
+    pub fn purge(&self) -> Result<(), StoreError> {
+        let days = self.retention()?.unwrap_or(DEFAULT_RETENTION_DAYS);
+        let mut index = lock(&self.index);
+        let now = (self.clock)();
+        let oldest = now.checked_sub_signed(TimeDelta::days(days.into()));
+        let is_expired = |date: DateTime<Utc>| oldest.is_some_and(|oldest| date < oldest);
+
+        for entry in fs::read_dir(self.folder.join("deleted"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let when = name
+                .to_str()
+                .and_then(|name| NaiveDateTime::parse_from_str(name, STAMP).ok());
+            if when.is_some_and(|when| is_expired(when.and_utc())) {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+
+        let newest_first: Vec<String> = snapshots::table
+            .select(snapshots::taken)
+            .order(snapshots::taken.desc())
+            .load(&mut *index)?;
+        let mut day = None;
+        for (rank, row) in newest_first.iter().enumerate() {
+            let taken = date::parse(row)?;
+            let is_last_of_day = day.replace(taken.date_naive()) != Some(taken.date_naive());
+            if rank == 0 || !is_expired(taken) && (is_last_of_day || now - taken <= ALL_SNAPSHOTS) {
+                continue;
+            }
+            match fs::remove_file(self.snapshot_file(taken)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            diesel::delete(snapshots::table.find(row)).execute(&mut *index)?;
         }
         Ok(())
     }
@@ -287,6 +371,10 @@ impl Store {
             .optional()?;
         Ok(days.and_then(|days| days.try_into().ok()))
     }
+}
+
+fn area_name(save_point: Option<i64>) -> String {
+    save_point.map_or_else(|| "data".to_owned(), |id| id.to_string())
 }
 
 /// Renames `from` over `to`, both in the storage folder, and makes the rename durable.
