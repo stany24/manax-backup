@@ -1,0 +1,16 @@
+services:
+  manax-backup:
+    image: manax-backup
+    build:
+      context: .
+      additional_contexts:
+        library: ../manax-library
+    ports:
+      - "8443:8443"
+    # Above the 30 s shutdown timeout.
+    stop_grace_period: 40s
+    volumes:
+      - manax-backup:/backup
+
+volumes:
+  manax-backup:
