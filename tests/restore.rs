@@ -142,7 +142,8 @@ async fn main_server(data: &Path) -> (AppState, String) {
     let database = Database::open(&config.database_path()).unwrap();
     let settings = Settings::load(data).unwrap();
     let features = Features::load(data).unwrap();
-    let state = AppState::new(database, config, settings, features);
+    let limits = Settings::load(data).unwrap();
+    let state = AppState::new(database, config, settings, limits, features);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = router(state.clone());
@@ -231,9 +232,10 @@ async fn the_main_server_starts_on_what_was_restored_elsewhere() {
     )
     .await
     .unwrap();
-    // The chapter, the poster and the settings.
-    assert_eq!(report.restored, 3);
+    // The chapter, the poster, the settings and the limits.
+    assert_eq!(report.restored, 4);
     assert!(data.join("settings.json").exists());
+    assert!(data.join("limits.json").exists());
     assert_eq!(report.save_points, [(save.to_str().unwrap().to_owned(), moved.clone())]);
     assert_eq!(save_points_of(&data), [moved.to_str().unwrap()]);
     assert!(!data.join("backup.json").exists());
