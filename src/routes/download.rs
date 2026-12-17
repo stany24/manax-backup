@@ -10,7 +10,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use hyper::body::{Frame, SizeHint};
-use manax_library::backup::{FileNameDto, SnapshotNameDto};
+use manax_library::backup::{DeletedFileNameDto, FileNameDto, SnapshotNameDto};
 use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 
 use super::{App, Refusal, allowed, blocking};
@@ -31,6 +31,16 @@ pub(super) async fn snapshot(
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
     let path = blocking(move || app.store.held_snapshot(name.taken)).await?;
+    send(path, &headers).await
+}
+
+pub(super) async fn deleted(
+    State(app): State<App>,
+    Query(query): Query<DeletedFileNameDto>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let name = allowed(query.name())?;
+    let path = blocking(move || Ok::<_, io::Error>(app.store.deleted_file(&name, query.deleted))).await?;
     send(path, &headers).await
 }
 

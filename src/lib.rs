@@ -1,6 +1,9 @@
+pub mod cli;
+pub mod client;
 pub mod config;
 pub mod identity;
 pub mod logging;
+pub mod restore;
 pub mod routes;
 pub mod server;
 pub mod store;
