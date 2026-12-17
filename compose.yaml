@@ -5,6 +5,7 @@ services:
       context: .
       additional_contexts:
         library: ../manax-library
+        server: ../manax-server
     ports:
       - "8443:8443"
     # Above the 30 s shutdown timeout.

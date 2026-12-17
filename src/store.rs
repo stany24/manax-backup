@@ -9,7 +9,7 @@
 //! The index is written after the file: a stop in between leaves it behind, and the main server sends again.
 //! Every call blocks: run it on the blocking pool.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -18,7 +18,7 @@ use std::time::SystemTime;
 
 use diesel::prelude::*;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
-use manax_library::backup::{FileNameDto, HeldFileDto, InventoryDto, SnapshotDto};
+use manax_library::backup::{FileNameDto, HeldFileDto, InventoryDto, RestoreFileDto, SnapshotDto};
 use manax_library::chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
 use manax_library::dto::date;
 use sha2::{Digest, Sha256};
@@ -32,6 +32,8 @@ const DATA: i64 = -1;
 const DEFAULT_RETENTION_DAYS: u32 = 30;
 /// How long every snapshot is kept, before one to a day is.
 const ALL_SNAPSHOTS: TimeDelta = TimeDelta::hours(24);
+/// How far the clocks of the two servers may be apart. A deleted file taken for one too many harms nothing.
+const CLOCK_SKEW: TimeDelta = TimeDelta::hours(1);
 /// How a date names what is in `deleted` and `snapshots`.
 const STAMP: &str = "%Y%m%dT%H%M%S%.9fZ";
 
@@ -126,6 +128,10 @@ impl Store {
             .to_str()
             .ok_or_else(|| io::Error::other("the storage folder is not UTF-8"))?;
         let mut index = SqliteConnection::establish(url).map_err(io::Error::other)?;
+        // An export reads the index of a running server.
+        diesel::sql_query("PRAGMA busy_timeout = 30000")
+            .execute(&mut index)
+            .map_err(io::Error::other)?;
         index.run_pending_migrations(MIGRATIONS).map_err(io::Error::other)?;
         Ok(Self {
             folder: folder.to_owned(),
@@ -158,16 +164,7 @@ impl Store {
 
     /// Whether the unfinished send holds the content its name announces.
     pub fn verify(&self, sha256: &str) -> io::Result<bool> {
-        let mut file = File::open(self.partial(sha256))?;
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0; 1 << 16];
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                return Ok(hex(&hasher.finalize()) == sha256);
-            }
-            hasher.update(&buffer[..read]);
-        }
+        Ok(hash_file(&self.partial(sha256))? == sha256)
     }
 
     fn area(&self, save_point: Option<i64>) -> PathBuf {
@@ -247,6 +244,88 @@ impl Store {
         Ok((held > 0).then(|| self.snapshot_file(taken)))
     }
 
+    /// The files as they were at `taken`, for a restore of the snapshot of that date: of each name, the last version
+    /// not modified after it among the one held and those deleted or replaced since, else the oldest of them.
+    pub fn files_at(&self, taken: DateTime<Utc>) -> Result<Vec<RestoreFileDto>, StoreError> {
+        let mut versions: BTreeMap<(Option<i64>, String), Vec<RestoreFileDto>> = BTreeMap::new();
+        {
+            // Nothing moves while both are listed.
+            let held = self.inventory_of(&mut lock(&self.index))?.files;
+            let mut deleted = self.deleted_since(taken - CLOCK_SKEW)?;
+            deleted.sort_by_key(|file| file.deleted);
+            let held = held.into_iter().map(|file| RestoreFileDto { file, deleted: None });
+            for version in deleted.into_iter().chain(held) {
+                let name = (version.file.name.save_point, version.file.name.path.clone());
+                versions.entry(name).or_default().push(version);
+            }
+        }
+        versions
+            .into_values()
+            .map(|mut versions| {
+                let chosen = versions.iter().rposition(|version| version.file.modified <= taken);
+                let mut chosen = versions.swap_remove(chosen.unwrap_or(0));
+                // The index keeps no hash of what is deleted: only what is chosen is read.
+                if let Some(when) = chosen.deleted {
+                    chosen.file.sha256 = hash_file(&self.deleted_path(&chosen.file.name, when))?;
+                }
+                Ok(chosen)
+            })
+            .collect()
+    }
+
+    /// What was deleted or replaced after `since`, the hashes left empty.
+    fn deleted_since(&self, since: DateTime<Utc>) -> io::Result<Vec<RestoreFileDto>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(self.folder.join("deleted"))? {
+            let entry = entry?;
+            let when = entry.file_name();
+            let when = when
+                .to_str()
+                .and_then(|name| NaiveDateTime::parse_from_str(name, STAMP).ok());
+            let Some(when) = when.map(|when| when.and_utc()).filter(|when| *when > since) else {
+                continue;
+            };
+            let mut folders = vec![entry.path()];
+            while let Some(folder) = folders.pop() {
+                for child in fs::read_dir(&folder)? {
+                    let child = child?;
+                    if child.file_type()?.is_dir() {
+                        folders.push(child.path());
+                        continue;
+                    }
+                    let path = child.path();
+                    let Some(name) = path.strip_prefix(entry.path()).ok().and_then(file_name) else {
+                        continue;
+                    };
+                    let metadata = child.metadata()?;
+                    found.push(RestoreFileDto {
+                        file: HeldFileDto {
+                            name,
+                            size: metadata.len(),
+                            modified: metadata.modified()?.into(),
+                            sha256: String::new(),
+                        },
+                        deleted: Some(when),
+                    });
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// `name` must have passed [`is_allowed`].
+    fn deleted_path(&self, name: &FileNameDto, when: DateTime<Utc>) -> PathBuf {
+        let mut path = self.folder.join("deleted").join(when.format(STAMP).to_string());
+        path.push(area_name(name.save_point));
+        path.extend(name.path.split('/'));
+        path
+    }
+
+    /// The file on disk of what was deleted or replaced at `when`.
+    pub fn deleted_file(&self, name: &FileNameDto, when: DateTime<Utc>) -> Option<PathBuf> {
+        Some(self.deleted_path(name, when)).filter(|path| path.is_file())
+    }
+
     /// Moves a file to `deleted`, and removes the folders it leaves empty. Nothing to do when it is not held.
     pub fn remove(&self, name: &FileNameDto) -> Result<(), StoreError> {
         let mut index = lock(&self.index);
@@ -324,10 +403,13 @@ impl Store {
     }
 
     pub fn inventory(&self) -> Result<InventoryDto, StoreError> {
-        let mut index = lock(&self.index);
+        self.inventory_of(&mut lock(&self.index))
+    }
+
+    fn inventory_of(&self, index: &mut SqliteConnection) -> Result<InventoryDto, StoreError> {
         let files = files::table
             .order((files::save_point, files::path))
-            .load::<(i64, String, i64, String, String)>(&mut *index)?
+            .load::<(i64, String, i64, String, String)>(index)?
             .into_iter()
             .map(|(save_point, path, size, modified, sha256)| {
                 Ok(HeldFileDto {
@@ -343,7 +425,7 @@ impl Store {
             .collect::<Result<_, StoreError>>()?;
         let snapshots = snapshots::table
             .order(snapshots::taken.desc())
-            .load::<(String, i64, String)>(&mut *index)?
+            .load::<(String, i64, String)>(index)?
             .into_iter()
             .map(|(taken, size, sha256)| {
                 Ok(SnapshotDto {
@@ -375,6 +457,31 @@ impl Store {
 
 fn area_name(save_point: Option<i64>) -> String {
     save_point.map_or_else(|| "data".to_owned(), |id| id.to_string())
+}
+
+/// The name of a path laid out as in `files/`, none for any other.
+fn file_name(path: &Path) -> Option<FileNameDto> {
+    let mut parts = path.iter().map(|part| part.to_str());
+    let save_point = match parts.next()?? {
+        "data" => None,
+        id => Some(id.parse().ok()?),
+    };
+    let path = parts.collect::<Option<Vec<_>>>()?.join("/");
+    Some(FileNameDto { save_point, path }).filter(is_allowed)
+}
+
+/// The SHA-256 of a file, as the protocol writes it.
+pub fn hash_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hex(&hasher.finalize()));
+        }
+        hasher.update(&buffer[..read]);
+    }
 }
 
 /// Renames `from` over `to`, both in the storage folder, and makes the rename durable.

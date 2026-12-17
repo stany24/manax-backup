@@ -1,17 +1,22 @@
 # syntax=docker/dockerfile:1
 
-# The library is a sibling repository: it comes from the `library` build context (see compose.yaml).
+# The library and the server are sibling repositories: they come from the `library` and `server` build contexts (see
+# compose.yaml).
 FROM rust:1.100-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends libsqlite3-dev
 WORKDIR /src
 COPY --from=library Cargo.toml /src/manax-library/
 COPY --from=library src /src/manax-library/src
 COPY --from=library sources /src/manax-library/sources
+# A test dependency, not built here, but Cargo reads its manifest and asks for its targets: empty stand-ins.
+COPY --from=server Cargo.toml /src/manax-server/
 COPY Cargo.toml Cargo.lock /src/manax-backup/
 COPY src /src/manax-backup/src
 COPY migrations /src/manax-backup/migrations
 # Benchmarks stay out of the image, but Cargo refuses a manifest whose targets are missing: an empty stand-in.
-RUN mkdir manax-library/benches && touch manax-library/benches/library.rs
+RUN mkdir manax-library/benches && touch manax-library/benches/library.rs \
+    && mkdir manax-server/src manax-server/benches \
+    && touch manax-server/src/lib.rs manax-server/benches/media.rs manax-server/benches/api.rs
 RUN cargo build --release --locked --manifest-path manax-backup/Cargo.toml
 
 FROM debian:trixie-slim

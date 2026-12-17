@@ -14,8 +14,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::{Json, Router};
 use manax_library::backup::{
-    DATABASE, FILES, FileNameDto, INVENTORY, InventoryDto, PROTOCOL_VERSION, RETENTION, RetentionDto, UPLOADS,
-    UploadDto, VERSION_HEADER, is_sha256,
+    DATABASE, DELETED, FILES, FileNameDto, INVENTORY, InventoryDto, PROTOCOL_VERSION, RESTORE, RETENTION,
+    RestoreFileDto, RetentionDto, SnapshotNameDto, UPLOADS, UploadDto, VERSION_HEADER, is_sha256,
 };
 use sha2::{Digest, Sha256};
 
@@ -39,6 +39,8 @@ pub fn router(store: Arc<Store>, key: &str) -> Router {
         .route(FILES, get(download::file).put(upload::file).delete(remove))
         .route(DATABASE, get(download::snapshot).put(upload::snapshot))
         .route(RETENTION, put(retention))
+        .route(RESTORE, get(restore))
+        .route(DELETED, get(download::deleted))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
 }
@@ -131,6 +133,13 @@ fn hash(sha256: &str) -> Result<(), Refusal> {
 
 async fn inventory(State(app): State<App>) -> Result<Json<InventoryDto>, Refusal> {
     blocking(move || app.store.inventory()).await.map(Json)
+}
+
+async fn restore(
+    State(app): State<App>,
+    Query(snapshot): Query<SnapshotNameDto>,
+) -> Result<Json<Vec<RestoreFileDto>>, Refusal> {
+    blocking(move || app.store.files_at(snapshot.taken)).await.map(Json)
 }
 
 async fn received(State(app): State<App>, Path(sha256): Path<String>) -> Result<Json<UploadDto>, Refusal> {
