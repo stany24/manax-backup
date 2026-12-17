@@ -1,13 +1,12 @@
 //! What the main server knows this server by: the key it sends, and the certificate it trusts by its fingerprint.
 //! Both are generated on first start and kept in the storage folder, readable by this program alone.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
+use manax_library::backup::client::{fingerprint, hex};
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
@@ -47,7 +46,7 @@ impl Identity {
         }
         let certificate = CertificateDer::from_pem_file(&certificate_file).map_err(io::Error::other)?;
         let private = PrivateKeyDer::from_pem_file(&private_file).map_err(io::Error::other)?;
-        let fingerprint = hex(&Sha256::digest(&certificate));
+        let fingerprint = fingerprint(&certificate);
         let tls = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?
@@ -61,13 +60,6 @@ impl Identity {
             generated,
         })
     }
-}
-
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut text, byte| {
-        let _ = write!(text, "{byte:02x}");
-        text
-    })
 }
 
 fn write_private(path: &Path, text: &str) -> io::Result<()> {
