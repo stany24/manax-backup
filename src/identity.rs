@@ -87,6 +87,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_empty_key_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("key"), "\n").unwrap();
+        let refused = Identity::load_or_generate(folder.path()).err().unwrap();
+        assert!(refused.to_string().contains("key file is empty"), "{refused}");
+    }
+
+    #[test]
     fn generated_once_and_kept() {
         let folder = tempfile::tempdir().unwrap();
         let first = Identity::load_or_generate(folder.path()).unwrap();
