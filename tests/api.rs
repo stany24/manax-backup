@@ -7,11 +7,13 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes, HttpBody, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use hyper::body::Frame;
+use manax_backup::client::Client;
 use manax_backup::identity::{Identity, hex};
 use manax_backup::store::Store;
 use manax_backup::{routes, server};
@@ -275,6 +277,32 @@ async fn an_interrupted_send_leaves_the_old_file_and_resumes() {
     assert_eq!(backup.received(new).await, r#"{"received":0}"#);
 }
 
+/// A body that goes silent after its first chunk, its connection still open.
+struct Silent(Option<Bytes>);
+
+impl HttpBody for Silent {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        match self.0.take() {
+            Some(chunk) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            None => Poll::Pending,
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_send_is_given_up_and_resumes() {
+    let backup = Backup::new();
+    let content = b"new content";
+    let uri = file_uri(None, "a", content, 0);
+    let silent = Body::new(Silent(Some(Bytes::from_static(b"new "))));
+    assert_eq!(backup.call(Method::PUT, &uri, silent).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(backup.received(content).await, r#"{"received":4}"#);
+    assert_eq!(backup.put(None, "a", content, 4).await, StatusCode::NO_CONTENT);
+}
+
 #[tokio::test]
 async fn content_that_does_not_match_is_dropped() {
     let backup = Backup::new();
@@ -491,4 +519,160 @@ async fn served_over_tls_only() {
     drop(client);
     stop.send(()).unwrap();
     serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn what_is_deleted_is_fetched_by_its_date_alone() {
+    let backup = Backup::new();
+    backup.put(Some(1), "1.cbz", b"gone", 0).await;
+    backup.delete(Some(1), "1.cbz").await;
+    let fetch = async |path: &str, deleted: &str| {
+        let uri = format!("/deleted?{}&deleted={deleted}", name_query(Some(1), path));
+        backup.call(Method::GET, &uri, Body::empty()).await
+    };
+    let (status, _, body) = fetch("1.cbz", DATE).await;
+    assert_eq!((status, body.as_slice()), (StatusCode::OK, b"gone".as_slice()));
+    assert_eq!(fetch("1.cbz", "2000-01-01T00:00:00Z").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(fetch("../../../key", DATE).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn what_is_not_valid_is_refused() {
+    let backup = Backup::new();
+    let good = sha256(b"x");
+    for hash in [good.to_uppercase(), "abc".to_owned()] {
+        let uri = format!("/files?path=a&size=1&modified={DATE}&sha256={hash}&offset=0");
+        let status = backup.call(Method::PUT, &uri, Body::from("x")).await.0;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{hash}");
+    }
+    let retention = request(Method::PUT, "/retention")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"days":-1}"#))
+        .unwrap();
+    assert_eq!(backup.send(retention).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(backup.store.retention().unwrap(), None);
+    // A part longer than the file system takes.
+    let long = "a".repeat(300);
+    assert_eq!(backup.put(None, &long, b"x", 0).await, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_range_the_file_does_not_reach_is_told() {
+    let backup = Backup::new();
+    backup.snapshot(DATE).await;
+    let uri = format!("/database?taken={DATE}");
+    let ranged = request(Method::GET, &uri)
+        .header(header::RANGE, "bytes=999-")
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, _) = backup.send(ranged).await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(headers[header::CONTENT_RANGE], format!("bytes */{}", DATE.len()));
+}
+
+#[tokio::test]
+async fn a_file_the_index_missed_is_set_aside_when_sent_again() {
+    let backup = Backup::new();
+    // As a stop between the file and its row leaves it.
+    fs::create_dir_all(backup.folder.path().join("storage/files/data")).unwrap();
+    fs::write(backup.folder.path().join("storage/files/data/a"), b"unindexed").unwrap();
+    assert_eq!(backup.put(None, "a", b"new", 0).await, StatusCode::NO_CONTENT);
+    assert_eq!(backup.deleted(), [("data/a".to_owned(), b"unindexed".to_vec())]);
+    assert_eq!(backup.on_disk("files/data/a").unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn what_is_missing_on_disk_does_not_stop_a_delete_or_a_purge() {
+    let backup = Backup::new();
+    backup.put(None, "a", b"a", 0).await;
+    fs::remove_file(backup.folder.path().join("storage/files/data/a")).unwrap();
+    let uri = format!("/files?{}", name_query(None, "a"));
+    assert_eq!(
+        backup.call(Method::GET, &uri, Body::empty()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    backup.delete(None, "a").await;
+    assert_eq!(backup.deleted(), []);
+
+    backup.snapshot("2026-11-01T12:00:00Z").await;
+    backup.snapshot(DATE).await;
+    fs::remove_file(
+        backup
+            .folder
+            .path()
+            .join("storage/snapshots/20261101T120000.000000000Z.db"),
+    )
+    .unwrap();
+    backup.store.purge().unwrap();
+    assert_eq!(backup.snapshots().await, ["12-16 10:20"]);
+}
+
+#[tokio::test]
+async fn the_copy_is_kept_across_a_restart() {
+    let backup = Backup::new();
+    backup.put(Some(1), "a", b"a", 0).await;
+    backup.snapshot(DATE).await;
+    backup.store.set_retention(7).unwrap();
+    let held = backup.store.inventory().unwrap();
+    let reopened = Store::open(&backup.folder.path().join("storage")).unwrap();
+    assert_eq!(reopened.inventory().unwrap(), held);
+    assert_eq!(reopened.retention().unwrap(), Some(7));
+}
+
+#[tokio::test]
+async fn a_stop_does_not_wait_for_idle_connections() {
+    let backup = Backup::new();
+    let identity = Identity::load_or_generate(backup.folder.path()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(server::serve(listener, identity.tls, backup.app.clone(), async {
+        let _ = stopped.await;
+    }));
+    // One that never shakes hands, and one between two requests.
+    let silent = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let fingerprint: Vec<String> = identity
+        .fingerprint
+        .to_uppercase()
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| String::from_utf8(pair.to_vec()).unwrap())
+        .collect();
+    let mut client = Client::connect(&address, KEY, &fingerprint.join(":")).await.unwrap();
+    client.inventory().await.unwrap();
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), serving)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(silent);
+}
+
+#[tokio::test]
+async fn connections_past_the_limit_wait_for_a_place() {
+    let backup = Backup::new();
+    let identity = Identity::load_or_generate(backup.folder.path()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(server::serve(
+        listener,
+        identity.tls,
+        backup.app.clone(),
+        std::future::pending(),
+    ));
+    let mut silent = Vec::new();
+    for _ in 0..64 {
+        silent.push(tokio::net::TcpStream::connect(&address).await.unwrap());
+    }
+    let mut waiting = std::pin::pin!(Client::connect(&address, KEY, &identity.fingerprint));
+    let early = tokio::time::timeout(Duration::from_millis(500), waiting.as_mut()).await;
+    assert!(early.is_err(), "a 65th connection was served");
+
+    drop(silent);
+    let mut client = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    client.inventory().await.unwrap();
 }

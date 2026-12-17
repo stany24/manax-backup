@@ -165,3 +165,21 @@ async fn retention(
     blocking(move || app.store.set_retention(retention.days)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_is_answered_by_what_caused_it() {
+        for (kind, status) in [
+            (io::ErrorKind::StorageFull, StatusCode::INSUFFICIENT_STORAGE),
+            (io::ErrorKind::QuotaExceeded, StatusCode::INSUFFICIENT_STORAGE),
+            (io::ErrorKind::InvalidFilename, StatusCode::BAD_REQUEST),
+            (io::ErrorKind::PermissionDenied, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let answer = Refusal::from(io::Error::from(kind)).into_response();
+            assert_eq!(answer.status(), status, "{kind:?}");
+        }
+    }
+}

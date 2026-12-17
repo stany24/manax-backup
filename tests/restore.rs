@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use axum::Router;
+use axum::http::StatusCode;
+use axum::routing::get;
 use diesel::prelude::*;
 use manax_backup::client::{Client, ClientError};
 use manax_backup::identity::{Identity, hex};
@@ -367,4 +370,205 @@ async fn what_cannot_be_restored_is_told() {
         .await
         .unwrap();
     assert!(matches!(wrong.inventory().await, Err(ClientError::Key)));
+}
+
+/// A backup server that answers what it likes, and a client of it.
+async fn lying(app: Router) -> (TempDir, Source) {
+    let folder = tempfile::tempdir().unwrap();
+    let identity = Identity::load_or_generate(folder.path()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(server::serve(listener, identity.tls, app, std::future::pending()));
+    let client = Client::connect(&address, &identity.key, &identity.fingerprint)
+        .await
+        .unwrap();
+    (folder, Source::Remote(Box::new(client)))
+}
+
+#[tokio::test]
+async fn a_name_from_the_server_that_would_escape_is_refused() {
+    // A database without save points, then a list naming one file.
+    let honest = Backup::start().await;
+    honest.keep_database(Utc::now(), &[]);
+    let snapshot = honest.store.inventory().unwrap().snapshots.remove(0);
+    let database = fs::read_dir(honest.folder.path().join("snapshots"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let database = fs::read(database.path()).unwrap();
+
+    for (path, sha256) in [
+        ("../escaped", "0".repeat(64)),
+        ("/tmp/escaped", "0".repeat(64)),
+        ("manax.db-wal", "0".repeat(64)),
+        ("a", "../../escaped".to_owned()),
+    ] {
+        let inventory = json!({"files": [], "snapshots": [snapshot]});
+        let file = json!([{"savePoint": null, "path": path, "size": 1,
+            "modified": "2026-12-16T10:00:00Z", "sha256": sha256, "deleted": null}]);
+        let database = database.clone();
+        let app = Router::new()
+            .route("/inventory", get(async move || inventory.to_string()))
+            .route("/database", get(async move || database))
+            .route("/restore", get(async move || file.to_string()));
+        let (_folder, source) = lying(app).await;
+        let new = tempfile::tempdir().unwrap();
+        let data = new.path().join("data");
+        let refused = restore(source, &options(&data, &[])).await;
+        assert!(matches!(refused, Err(RestoreError::Name(_))), "{path}: {refused:?}");
+        assert_eq!(fs::read_dir(new.path()).unwrap().count(), 1, "{path}");
+        assert!(!data.join("manax.db").exists(), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn what_the_server_answers_amiss_is_told() {
+    for (status, expected) in [
+        (StatusCode::UPGRADE_REQUIRED, "speaks another protocol version"),
+        (StatusCode::NOT_FOUND, "does not hold what is asked"),
+        (StatusCode::INTERNAL_SERVER_ERROR, "answered 500"),
+        (StatusCode::OK, "unreadable answer"),
+    ] {
+        let app = Router::new().route("/inventory", get(async move || (status, "not json")));
+        let (_folder, source) = lying(app).await;
+        let new = tempfile::tempdir().unwrap();
+        let error = restore(source, &options(new.path(), &[])).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn content_damaged_in_the_copy_is_not_restored() {
+    let (backup, _) = with_history().await;
+    let held = backup.folder.path().join("files/data/persons/4");
+    fs::write(&held, b"fa??").unwrap();
+    let new = tempfile::tempdir().unwrap();
+    let (data, save) = (new.path().join("data"), new.path().join("save"));
+    let options = options(&data, &[("/old", &save)]);
+
+    let refused = restore(backup.remote().await, &options).await;
+    assert!(matches!(refused, Err(RestoreError::Content(_))), "{refused:?}");
+    assert!(!data.join("manax.db").exists());
+    assert_eq!(fs::read_dir(data.join("persons")).unwrap().count(), 0);
+
+    // Repaired, the same run completes.
+    fs::write(&held, b"face").unwrap();
+    restore(backup.remote().await, &options).await.unwrap();
+    assert_eq!(fs::read(data.join("persons/4")).unwrap(), b"face");
+    assert!(data.join("manax.db").exists());
+}
+
+#[tokio::test]
+async fn a_partial_longer_than_its_file_is_started_over() {
+    let (backup, _) = with_history().await;
+    let new = tempfile::tempdir().unwrap();
+    let (data, save) = (new.path().join("data"), new.path().join("save"));
+    fs::create_dir_all(save.join("1")).unwrap();
+    let sha256 = hex(&Sha256::digest(b"replaced"));
+    fs::write(
+        save.join(format!("1/.{sha256}.manax-restore")),
+        b"far too long to be it",
+    )
+    .unwrap();
+    restore(backup.remote().await, &options(&data, &[("/old", &save)]))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(save.join("1/1.cbz")).unwrap(), b"replaced");
+}
+
+#[tokio::test]
+async fn a_log_without_its_database_is_refused() {
+    let (backup, _) = with_history().await;
+    for name in ["manax.db-wal", "manax.db-journal"] {
+        let new = tempfile::tempdir().unwrap();
+        fs::write(new.path().join(name), b"a log").unwrap();
+        let refused = restore(backup.remote().await, &options(new.path(), &[])).await;
+        assert!(matches!(refused, Err(RestoreError::DatabaseExists(_))), "{refused:?}");
+    }
+}
+
+#[tokio::test]
+async fn save_points_can_trade_places_but_not_share_one() {
+    let backup = Backup::start().await;
+    let new = tempfile::tempdir().unwrap();
+    let (data, a, b) = (new.path().join("data"), new.path().join("a"), new.path().join("b"));
+    backup.keep(Some(1), "one", b"1", Utc::now() - TimeDelta::days(1));
+    backup.keep(Some(2), "two", b"2", Utc::now() - TimeDelta::days(1));
+    // A save point the database does not have.
+    backup.keep(Some(3), "three", b"3", Utc::now() - TimeDelta::days(1));
+    backup.keep_database(Utc::now(), &[(1, a.to_str().unwrap()), (2, b.to_str().unwrap())]);
+
+    let shared = options(&data, &[(a.to_str().unwrap(), &b)]);
+    let refused = restore(backup.remote().await, &shared).await;
+    assert!(matches!(refused, Err(RestoreError::SamePath(_))), "{refused:?}");
+
+    let traded = options(&data, &[(a.to_str().unwrap(), &b), (b.to_str().unwrap(), &a)]);
+    let report = restore(backup.remote().await, &traded).await.unwrap();
+    assert_eq!((report.restored, report.skipped), (2, 1));
+    assert_eq!(save_points_of(&data), [b.to_str().unwrap(), a.to_str().unwrap()]);
+    assert_eq!(fs::read(b.join("one")).unwrap(), b"1");
+    assert_eq!(fs::read(a.join("two")).unwrap(), b"2");
+}
+
+#[tokio::test]
+async fn a_snapshot_takes_the_oldest_version_and_allows_for_the_clocks() {
+    let backup = Backup::start().await;
+    let taken = Utc::now() - TimeDelta::days(1);
+    let name = |path: &str| FileNameDto {
+        save_point: None,
+        path: path.into(),
+    };
+    // Only versions dated after the snapshot: the oldest.
+    backup.keep(None, "late", b"first", taken + TimeDelta::hours(2));
+    backup.keep(None, "late", b"second", taken + TimeDelta::hours(3));
+    // Deleted just before the snapshot by the clock of this server, and long before.
+    for (path, ahead) in [("within", 59), ("beyond", 61)] {
+        backup.keep(None, path, b"gone", taken - TimeDelta::days(1));
+        *backup.now.lock().unwrap() = taken - TimeDelta::minutes(ahead);
+        backup.store.remove(&name(path)).unwrap();
+    }
+    let files = backup.store.files_at(taken).unwrap();
+    let chosen: Vec<_> = files
+        .iter()
+        .map(|file| (file.file.name.path.as_str(), file.file.sha256.clone()))
+        .collect();
+    let sha256 = |content: &[u8]| hex(&Sha256::digest(content));
+    assert_eq!(chosen, [("late", sha256(b"first")), ("within", sha256(b"gone"))]);
+}
+
+/// A server naming one snapshot, and sending `database` whole whatever is asked.
+async fn naming(size: u64, sha256: &str, database: &'static str) -> (TempDir, Source) {
+    let inventory = json!({"files": [], "snapshots": [
+        {"taken": "2026-12-16T10:00:00Z", "size": size, "sha256": sha256}]});
+    let app = Router::new()
+        .route("/inventory", get(async move || inventory.to_string()))
+        .route("/database", get(async move || database));
+    lying(app).await
+}
+
+#[tokio::test]
+async fn a_snapshot_that_cannot_be_received_is_refused() {
+    let sha256 = hex(&Sha256::digest(b"database"));
+    let new = tempfile::tempdir().unwrap();
+    let options = options(new.path(), &[]);
+
+    let (_folder, source) = naming(8, "../../escaped", "database").await;
+    let refused = restore(source, &options).await;
+    assert!(matches!(refused, Err(RestoreError::Name(_))), "{refused:?}");
+
+    #[cfg(unix)]
+    {
+        let (_folder, source) = naming(u64::MAX / 2, &sha256, "database").await;
+        let refused = restore(source, &options).await;
+        assert!(matches!(refused, Err(RestoreError::Space { .. })), "{refused:?}");
+    }
+
+    // Appending a whole answer to what is held would damage it.
+    let partial = new.path().join(format!(".{sha256}.manax-restore"));
+    fs::write(&partial, b"data").unwrap();
+    let (_folder, source) = naming(8, &sha256, "database").await;
+    let error = restore(source, &options).await.unwrap_err();
+    assert!(error.to_string().contains("range asked was ignored"), "{error}");
+    assert_eq!(fs::read(&partial).unwrap(), b"data");
 }

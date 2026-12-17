@@ -26,7 +26,8 @@ main server machine (key from `MANAX_BACKUP_KEY`, else the input); `manax-backup
 - [src/identity.rs](src/identity.rs): key and self-signed certificate.
 - [src/cli.rs](src/cli.rs): the commands. [src/restore.rs](src/restore.rs): restore and export, one code path over two
   sources, [src/client.rs](src/client.rs) (the protocol over TLS) or the store.
-- Tests: [tests/restore.rs](tests/restore.rs) runs `manax-server` (a dev-dependency) before and after.
+- Tests: [tests/restore.rs](tests/restore.rs) runs `manax-server` (a dev-dependency) before and after;
+  [tests/cli.rs](tests/cli.rs) runs the program itself.
 
 ## Rules
 
