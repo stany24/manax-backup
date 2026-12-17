@@ -18,12 +18,11 @@ use std::time::SystemTime;
 
 use diesel::prelude::*;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
+use manax_library::backup::client::hex;
 use manax_library::backup::{FileNameDto, HeldFileDto, InventoryDto, RestoreFileDto, SnapshotDto};
 use manax_library::chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
 use manax_library::dto::date;
 use sha2::{Digest, Sha256};
-
-use crate::identity::hex;
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!();
 /// `save_point` of the data folder in the index.

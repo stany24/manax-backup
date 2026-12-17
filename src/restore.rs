@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use diesel::prelude::*;
+use manax_library::backup::client::target;
 use manax_library::backup::{
     DATABASE, DELETED, DeletedFileNameDto, FILES, FileNameDto, HeldFileDto, RestoreFileDto, SnapshotDto,
     SnapshotNameDto, is_sha256,
@@ -127,13 +128,11 @@ impl Source {
         match self {
             Self::Remote(client) => match wanted {
                 Wanted::Database(snapshot) => {
-                    let query = serde_json::to_value(SnapshotNameDto { taken: snapshot.taken });
-                    client.download(DATABASE, query, offset, into).await?;
+                    let target = target(DATABASE, &SnapshotNameDto { taken: snapshot.taken })?;
+                    client.download(&target, offset, into).await?;
                 }
                 Wanted::File(RestoreFileDto { file, deleted: None }) => {
-                    client
-                        .download(FILES, serde_json::to_value(&file.name), offset, into)
-                        .await?;
+                    client.download(&target(FILES, &file.name)?, offset, into).await?;
                 }
                 Wanted::File(RestoreFileDto {
                     file,
@@ -144,9 +143,7 @@ impl Source {
                         path: file.name.path.clone(),
                         deleted: *when,
                     };
-                    client
-                        .download(DELETED, serde_json::to_value(&query), offset, into)
-                        .await?;
+                    client.download(&target(DELETED, &query)?, offset, into).await?;
                 }
             },
             Self::Local(store) => {

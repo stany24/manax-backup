@@ -10,10 +10,11 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use diesel::prelude::*;
 use manax_backup::client::{Client, ClientError};
-use manax_backup::identity::{Identity, hex};
+use manax_backup::identity::Identity;
 use manax_backup::restore::{Options, Report, RestoreError, Source, restore};
 use manax_backup::store::Store;
 use manax_backup::{routes, server};
+use manax_library::backup::client::hex;
 use manax_library::backup::{FileNameDto, HeldFileDto, SnapshotDto};
 use manax_library::chrono::{DateTime, TimeDelta, Utc};
 use manax_library::dto::backup::BackupSettingsUpdateDto;
@@ -371,7 +372,7 @@ async fn what_cannot_be_restored_is_told() {
     let mut wrong = Client::connect(&backup.address, "wrong", &backup.fingerprint)
         .await
         .unwrap();
-    assert!(matches!(wrong.inventory().await, Err(ClientError::Key)));
+    assert!(matches!(wrong.inventory().await, Err(ClientError::WrongKey)));
 }
 
 /// A backup server that answers what it likes, and a client of it.
