@@ -1258,6 +1258,7 @@ name = "manax-library"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "getrandom 0.4.4",
  "hyper",
  "hyper-util",
  "serde",
@@ -1295,7 +1296,6 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
- "tokio-rustls",
  "tokio-util",
  "tower",
  "tower-http 0.7.1",
