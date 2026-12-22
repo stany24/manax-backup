@@ -22,7 +22,7 @@ RUN cargo build --release --locked --manifest-path manax-backup/Cargo.toml
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends libsqlite3-0 && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/manax-backup/target/release/manax-backup /usr/local/bin/
-COPY THIRD-PARTY-LICENSES /usr/share/doc/manax-backup/
+COPY LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES /usr/share/doc/manax-backup/
 # The copy, its index, the key, the certificate and the logs live in the volume.
 ENV MANAX_BACKUP_DIR=/backup
 RUN mkdir /backup && chown 1654:1654 /backup
