@@ -10,6 +10,10 @@ change it there.
 `docker compose up`. The first start prints the key and the certificate fingerprint to the console, never to the log
 files; the key stays in the `key` file of the storage folder.
 
+Third-party licenses: [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES), in the image at `/usr/share/doc/manax-backup/`,
+written by [licenses.sh](licenses.sh) (`cargo-about`, [about.toml](about.toml), [about.hbs](about.hbs)). Run it after a
+dependency change: [tests/licenses.rs](tests/licenses.rs) fails on a crate listed that `Cargo.lock` no longer holds.
+
 ## Restore
 
 `manax-backup restore --address HOST:PORT --fingerprint HEX --data FOLDER [--map OLD=NEW]... [--at DATE]` on the new
