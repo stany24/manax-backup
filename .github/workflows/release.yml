@@ -1,0 +1,74 @@
+# Runs on the GitHub mirror. Builds the archives of a release and keeps them as artifacts; publishes nothing.
+name: Release builds
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, machine: x86_64, arch: amd64 }
+          - { os: ubuntu-24.04-arm, machine: aarch64, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      MACHINE: ${{ matrix.machine }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: manax-backup
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/manax-library
+          # A release is built with the same tag of its sibling, anything else with its main branch.
+          ref: ${{ github.ref_type == 'tag' && github.ref_name || 'main' }}
+          # SIBLINGS_TOKEN is needed only while the sibling is private.
+          token: ${{ secrets.SIBLINGS_TOKEN || github.token }}
+          path: manax-library
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/manax-server
+          # A release is built with the same tag of its sibling, anything else with its main branch.
+          ref: ${{ github.ref_type == 'tag' && github.ref_name || 'main' }}
+          # SIBLINGS_TOKEN is needed only while the sibling is private.
+          token: ${{ secrets.SIBLINGS_TOKEN || github.token }}
+          path: manax-server
+          persist-credentials: false
+      - name: Build the image, and the archive from its binary
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' manax-backup/Cargo.toml | head -n 1)
+          image="manax-backup:$version-$ARCH"
+          name="manax-backup-$version-linux-$MACHINE"
+          docker buildx build --load -t "$image" --build-context library=manax-library --build-context server=manax-server manax-backup
+          mkdir -p "dist/$name"
+          container=$(docker create "$image")
+          docker cp "$container:/usr/local/bin/manax-backup" "dist/$name/"
+          docker rm "$container"
+          cp manax-backup/{LICENSE-MIT,LICENSE-APACHE,THIRD-PARTY-LICENSES} "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          docker save "$image" | gzip >"dist/$name-image.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manax-backup-linux-${{ matrix.machine }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0

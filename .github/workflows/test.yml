@@ -1,0 +1,68 @@
+# Runs on the GitHub mirror. The main repository is on Forgejo.
+name: Test
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: manax-backup
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/manax-library
+          # A release is built with the same tag of its sibling, anything else with its main branch.
+          ref: ${{ github.ref_type == 'tag' && github.ref_name || 'main' }}
+          # SIBLINGS_TOKEN is needed only while the sibling is private.
+          token: ${{ secrets.SIBLINGS_TOKEN || github.token }}
+          path: manax-library
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/manax-server
+          # A release is built with the same tag of its sibling, anything else with its main branch.
+          ref: ${{ github.ref_type == 'tag' && github.ref_name || 'main' }}
+          # SIBLINGS_TOKEN is needed only while the sibling is private.
+          token: ${{ secrets.SIBLINGS_TOKEN || github.token }}
+          path: manax-server
+          persist-credentials: false
+      - run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: manax-backup
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Format
+        working-directory: manax-backup
+        run: cargo fmt --check
+      - name: Clippy
+        working-directory: manax-backup
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        working-directory: manax-backup
+        run: cargo test --locked
