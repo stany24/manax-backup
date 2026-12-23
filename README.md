@@ -40,17 +40,28 @@ snapshots kept for the retention period.
 
 ## Running with Docker
 
-There is no prebuilt image yet. The image builds against the shared library and needs the server's repository too
-(Cargo reads its manifest, as the tests run the server; nothing of it is built), so clone the three side by side, at
-the same release tag (the latest is on the [releases](https://git.stan-gouvernon.ch/Stany24/manax-backup/releases) page):
+The image is published for x86_64 and ARM64 as `git.stan-gouvernon.ch/stany24/manax-backup`, tagged with each
+release's version (see the [releases](https://git.stan-gouvernon.ch/Stany24/manax-backup/releases) for the latest one
+and its notes) and `latest`. Use the same release as your server. Put this in a `compose.yaml`:
+
+```yaml
+services:
+  manax-backup:
+    image: git.stan-gouvernon.ch/stany24/manax-backup:0.2.0
+    ports:
+      - "8443:8443"
+    stop_grace_period: 40s
+    volumes:
+      - manax-backup:/backup
+
+volumes:
+  manax-backup:
+```
+
+Then start it beside that file, and read its log:
 
 ```sh
-VERSION=v0.2.0
-git clone --branch $VERSION https://git.stan-gouvernon.ch/Stany24/manax-library.git
-git clone --branch $VERSION https://git.stan-gouvernon.ch/Stany24/manax-server.git
-git clone --branch $VERSION https://git.stan-gouvernon.ch/Stany24/manax-backup.git
-cd manax-backup
-docker compose up -d --build
+docker compose up -d
 docker compose logs manax-backup
 ```
 
@@ -64,6 +75,28 @@ shows how the copy is going.
 - The fingerprint is written to the log at every start (`docker compose logs manax-backup`).
 - For a new key, delete the `key` file; for a new certificate, delete `cert.pem` and `key.pem`. Restart, then enter
   the new values in the client.
+
+### Building the image
+
+To build the image yourself instead: it builds against the shared library and needs the server's repository too (Cargo
+reads its manifest, as the tests run the server; nothing of it is built), so clone the three side by side, at the same
+release tag. The `compose.yaml` of this repository builds it:
+
+```sh
+VERSION=v0.2.0
+git clone --branch $VERSION https://git.stan-gouvernon.ch/Stany24/manax-library.git
+git clone --branch $VERSION https://git.stan-gouvernon.ch/Stany24/manax-server.git
+git clone --branch $VERSION https://git.stan-gouvernon.ch/Stany24/manax-backup.git
+cd manax-backup
+docker compose up -d --build
+```
+
+## Running without Docker
+
+Each [release](https://git.stan-gouvernon.ch/Stany24/manax-backup/releases) has the `manax-backup` program for
+Linux, x86_64 and ARM64. It needs glibc 2.38 or newer (Debian 13, Ubuntu 24.04 or later)
+and SQLite (`libsqlite3-0` on Debian and Ubuntu). On older systems, use Docker. Its settings are under
+[Configuration](#configuration).
 
 ## Configuration
 
@@ -100,8 +133,8 @@ the copy; stopped halfway, it can be run again and goes on where it was.
 
 ### With Docker
 
-The image holds the `manax-backup` program, so run it through `docker compose run` from this repository, with the
-folders to fill bind mounted and writable by uid 1654:
+The image holds the `manax-backup` program, so run it through `docker compose run` beside your `compose.yaml`, with
+the folders to fill bind mounted and writable by uid 1654:
 
 ```sh
 docker compose run --rm -v /path/to/new/data:/restore manax-backup export --data /restore
@@ -128,13 +161,17 @@ cargo build --release
 
 ## Contributing
 
-Bug reports, ideas and pull requests are welcome, as issues and pull requests in the repository they concern (see the
-table at the top).
+Bug reports, ideas and pull requests are welcome on the GitHub mirror of the repository they concern:
+[server](https://github.com/stany24/manax-server/issues), [client](https://github.com/stany24/manax-client/issues),
+[backup](https://github.com/stany24/manax-backup/issues) or
+[library](https://github.com/stany24/manax-library/issues). Pull requests are merged by hand into the main repository,
+which the mirror follows.
 
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
-The licenses of the third-party software built into the backup server are in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES).
+The licenses of the third-party software built into the backup server are in
+[THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES).
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you,
 as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
