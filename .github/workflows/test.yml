@@ -7,9 +7,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+  # Run again by the release builds, which wait for it.
+  workflow_call:
 
 concurrency:
-  group: test-${{ github.ref }}
+  group: test-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
