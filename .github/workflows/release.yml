@@ -18,7 +18,12 @@ defaults:
     shell: bash
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+
   linux:
+    needs: test
     strategy:
       fail-fast: false
       matrix:
