@@ -36,9 +36,15 @@ tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
 
+# Full debug info is written again into every test binary at each link, most of the time of a rebuild. Backtraces keep
+# the lines of this crate; for variables in a debugger: `CARGO_PROFILE_DEV_DEBUG=full`.
+[profile.dev]
+debug = "line-tables-only"
+
 # Hashing whole files is slow unoptimized: dependencies are built optimized even in debug.
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
 
 [profile.release]
 lto = "thin"
