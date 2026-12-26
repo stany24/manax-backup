@@ -47,7 +47,7 @@ and its notes) and `latest`. Use the same release as your server. Put this in a 
 ```yaml
 services:
   manax-backup:
-    image: git.stan-gouvernon.ch/stany24/manax-backup:0.2.0
+    image: git.stan-gouvernon.ch/stany24/manax-backup:0.3.0
     ports:
       - "8443:8443"
     stop_grace_period: 40s
@@ -83,7 +83,7 @@ reads its manifest, as the tests run the server; nothing of it is built), so clo
 release tag. The `compose.yaml` of this repository builds it:
 
 ```sh
-VERSION=v0.2.0
+VERSION=v0.3.0
 git clone --branch $VERSION https://git.stan-gouvernon.ch/Stany24/manax-library.git
 git clone --branch $VERSION https://git.stan-gouvernon.ch/Stany24/manax-server.git
 git clone --branch $VERSION https://git.stan-gouvernon.ch/Stany24/manax-backup.git
