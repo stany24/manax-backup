@@ -243,8 +243,8 @@ impl Store {
         Ok((held > 0).then(|| self.snapshot_file(taken)))
     }
 
-    /// The files as they were at `taken`, for a restore of the snapshot of that date: of each name, the last version
-    /// not modified after it among the one held and those deleted or replaced since, else the oldest of them.
+    /// The files as they were at `taken`, for a restore of the snapshot of that date: of each name, one version among the
+    /// one held and those deleted or replaced since (see [`version_at`]).
     pub fn files_at(&self, taken: DateTime<Utc>) -> Result<Vec<RestoreFileDto>, StoreError> {
         let mut versions: BTreeMap<(Option<i64>, String), Vec<RestoreFileDto>> = BTreeMap::new();
         {
@@ -258,11 +258,14 @@ impl Store {
                 versions.entry(name).or_default().push(version);
             }
         }
-        versions
+        let mut chosen: BTreeMap<_, _> = versions
+            .into_iter()
+            .map(|(name, versions)| (name, version_at(versions, taken)))
+            .collect();
+        drop_clashes(&mut chosen, taken);
+        chosen
             .into_values()
-            .map(|mut versions| {
-                let chosen = versions.iter().rposition(|version| version.file.modified <= taken);
-                let mut chosen = versions.swap_remove(chosen.unwrap_or(0));
+            .map(|mut chosen| {
                 // The index keeps no hash of what is deleted: only what is chosen is read.
                 if let Some(when) = chosen.deleted {
                     chosen.file.sha256 = hash_file(&self.deleted_path(&chosen.file.name, when))?;
@@ -452,6 +455,58 @@ impl Store {
             .optional()?;
         Ok(days.and_then(|days| days.try_into().ok()))
     }
+}
+
+/// Of the versions of a name, oldest first, the one there was at `taken`. The oldest was still held then, but may have
+/// been replaced on the main server just before, and here just after: a later one is taken when its date tells so, being
+/// after that of the one it replaced and not after `taken`. A date that goes back (a file copied with its own) tells
+/// nothing of when it was put there.
+fn version_at(versions: Vec<RestoreFileDto>, taken: DateTime<Utc>) -> RestoreFileDto {
+    versions
+        .into_iter()
+        .reduce(|chosen, next| {
+            let is_later = next.file.modified > chosen.file.modified || !is_held_at(&chosen, taken);
+            if next.file.modified <= taken && is_later {
+                next
+            } else {
+                chosen
+            }
+        })
+        .expect("a name has a version")
+}
+
+/// Whether the version was neither deleted nor replaced yet at `taken`, the clocks taken for equal.
+fn is_held_at(version: &RestoreFileDto, taken: DateTime<Utc>) -> bool {
+    version.deleted.is_none_or(|when| when > taken)
+}
+
+/// A name may be of a file at one time and of a folder at another, and only one of them can be restored: the likelier to
+/// have been there at `taken`.
+fn drop_clashes(chosen: &mut BTreeMap<(Option<i64>, String), RestoreFileDto>, taken: DateTime<Utc>) {
+    // The higher, the likelier: of those dated before, the last; of those dated after, the first.
+    let likelihood = |version: &RestoreFileDto| {
+        let since = version.file.modified - taken;
+        let is_before = since <= TimeDelta::zero();
+        (
+            is_before,
+            is_held_at(version, taken),
+            if is_before { since } else { -since },
+        )
+    };
+    let mut dropped = HashSet::new();
+    for ((save_point, path), inside) in &*chosen {
+        for (end, _) in path.match_indices('/') {
+            let name = (*save_point, path[..end].to_owned());
+            if let Some(file) = chosen.get(&name) {
+                dropped.insert(if likelihood(file) >= likelihood(inside) {
+                    (*save_point, path.clone())
+                } else {
+                    name
+                });
+            }
+        }
+    }
+    chosen.retain(|name, _| !dropped.contains(name));
 }
 
 fn area_name(save_point: Option<i64>) -> String {

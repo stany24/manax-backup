@@ -1222,8 +1222,7 @@ async fn files_changed_since_the_last_snapshot_come_back_as_its_database_knows_t
 }
 
 #[tokio::test]
-#[ignore = "known bug: files newer than the snapshot are restored, and the id of their serie is given again"]
-async fn a_serie_created_after_a_restore_has_nothing_of_one_the_snapshot_did_not_know() {
+async fn what_is_created_after_a_restore_has_nothing_of_what_the_snapshot_did_not_know() {
     let (library, backup) = copied(70).await;
     let before = library.main.contents();
     let lost = library.main.add_serie(&library.save_points[1], "Lost").await;
@@ -1232,12 +1231,20 @@ async fn a_serie_created_after_a_restore_has_nothing_of_one_the_snapshot_did_not
         .main
         .set_image(&format!("/api/series/{lost}/poster"), &image)
         .await;
+    let lost = library.main.add_person("Lost").await;
+    library
+        .main
+        .set_image(&format!("/api/persons/{lost}/poster"), &image)
+        .await;
     library.main.copy().await;
 
     let new = restored(backup.remote().await, &before, None).await;
     let main = Main::start(&new.data, Owner::SignsIn).await;
     let created = main.json(Method::POST, "/api/series", json!({"title": "New"})).await;
     let (status, _) = main.get(&format!("/api/series/{created}/poster")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let created = main.add_person("New").await;
+    let (status, _) = main.get(&format!("/api/persons/{created}/poster")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -1371,37 +1378,52 @@ async fn a_dead_machine_is_restored_at_the_same_paths() {
 }
 
 #[tokio::test]
-#[ignore = "known bug: the new file is sent before the old one is deleted, which the store refuses at every pass"]
 async fn a_folder_can_take_the_name_of_a_file() {
     let (library, backup) = copied(120).await;
     let path = library.series[0].folder.join("extras");
     write(&path, b"a file");
     library.main.copy().await;
+    backup.date_last_snapshot(Utc::now() - TimeDelta::days(1));
+    library.main.copy().await;
+    let before = library.main.contents();
     fs::remove_file(&path).unwrap();
     write(&path.join("inside"), b"now a folder");
-    // Whatever the first pass leaves, the next one ends.
-    let _ = Syncer::new(library.main.state.clone()).pass().await;
     library.main.copy().await;
-    backup.assert_holds(&library.main.contents());
+    let after = library.main.contents();
+    backup.assert_holds(&after);
+
+    let new = restored(backup.remote().await, &before, None).await;
+    before.assert_restored_as(&new.contents, "before the trade");
+    backup.date_last_snapshot(Utc::now() - TimeDelta::hours(2));
+    library.main.copy().await;
+    let new = restored(backup.remote().await, &after, None).await;
+    after.assert_restored_as(&new.contents, "after the trade");
 }
 
 #[tokio::test]
-#[ignore = "known bug: the new file is sent before the old ones are deleted, which the store refuses at every pass"]
 async fn a_file_can_take_the_name_of_a_folder() {
     let (library, backup) = copied(121).await;
     let path = library.series[0].folder.join("extras");
     write(&path.join("inside"), b"a folder");
     library.main.copy().await;
+    backup.date_last_snapshot(Utc::now() - TimeDelta::days(1));
+    library.main.copy().await;
+    let before = library.main.contents();
     fs::remove_dir_all(&path).unwrap();
     write(&path, b"now a file");
-    // Whatever the first pass leaves, the next one ends.
-    let _ = Syncer::new(library.main.state.clone()).pass().await;
     library.main.copy().await;
-    backup.assert_holds(&library.main.contents());
+    let after = library.main.contents();
+    backup.assert_holds(&after);
+
+    let new = restored(backup.remote().await, &before, None).await;
+    before.assert_restored_as(&new.contents, "before the trade");
+    backup.date_last_snapshot(Utc::now() - TimeDelta::hours(2));
+    library.main.copy().await;
+    let new = restored(backup.remote().await, &after, None).await;
+    after.assert_restored_as(&new.contents, "after the trade");
 }
 
 #[tokio::test]
-#[ignore = "known bug: the version is chosen by its modified date alone, not by when it was replaced"]
 async fn a_file_replaced_by_one_dated_before_it_comes_back_from_the_snapshot_that_had_it() {
     let (library, backup) = copied(122).await;
     let now = Utc::now();
