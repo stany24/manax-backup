@@ -31,7 +31,8 @@ main server machine (key from `MANAX_BACKUP_KEY`, else the input); `manax-backup
 - [src/cli.rs](src/cli.rs): the commands. [src/restore.rs](src/restore.rs): restore and export, one code path over two
   sources, [src/client.rs](src/client.rs) (the restore's calls over the library's `backup::client` connection) or the store.
 - Tests: [tests/restore.rs](tests/restore.rs) runs `manax-server` (a dev-dependency) before and after;
-  [tests/cli.rs](tests/cli.rs) runs the program itself.
+  [tests/cli.rs](tests/cli.rs) runs the program itself; [tests/end_to_end.rs](tests/end_to_end.rs) (Linux only) copies and
+  restores libraries generated from fixed seeds, its `#[ignore]`d tests being known bugs.
 
 ## Rules
 
