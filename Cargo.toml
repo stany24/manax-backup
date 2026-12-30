@@ -35,6 +35,8 @@ tempfile = "3.27.0"
 # Paused time, for the timeouts.
 tokio = { version = "1.54.1", features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
+# The chapters uploaded to the main server (tests/end_to_end.rs).
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 # Full debug info is written again into every test binary at each link, most of the time of a rebuild. Backtraces keep
 # the lines of this crate; for variables in a debugger: `CARGO_PROFILE_DEV_DEBUG=full`.

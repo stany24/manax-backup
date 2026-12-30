@@ -197,7 +197,7 @@ fn save_points_and_files_in_the_way_are_printed() {
         modified: Utc::now(),
         sha256,
     };
-    store.keep_file(&file).unwrap();
+    store.keep_file(&file, None).unwrap();
     let map = format!("/old={}", save.display());
     let arguments = ["export", "--data", data.to_str().unwrap(), "--map", &map];
 
