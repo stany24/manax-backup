@@ -370,6 +370,18 @@ impl Backup {
         assert_eq!(changed, 1);
     }
 
+    /// Dates of `when` what the main server says was put there since `since`: tests cannot move that date.
+    fn date_changes(&self, since: SystemTime, when: DateTime<Utc>) {
+        let stamp = |date: DateTime<Utc>| date.to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let index = self.folder.path().join("backup.db");
+        let mut connection = SqliteConnection::establish(index.to_str().unwrap()).unwrap();
+        diesel::sql_query("UPDATE files SET changed = ? WHERE changed >= ?")
+            .bind::<Text, _>(stamp(when))
+            .bind::<Text, _>(stamp(since.into()))
+            .execute(&mut connection)
+            .unwrap();
+    }
+
     fn deleted(&self) -> usize {
         fs::read_dir(self.folder.path().join("deleted")).unwrap().count()
     }
@@ -960,6 +972,7 @@ async fn history(seed: u64, days: usize) -> (Library, Backup, Vec<(DateTime<Utc>
         *backup.now.lock().unwrap() = changed;
         let contents = library.main.contents();
         library.main.copy().await;
+        backup.date_changes(start, changed);
         backup.assert_holds(&contents);
         if day + 1 < days {
             backup.date_last_snapshot(snapshot);
@@ -1443,6 +1456,31 @@ async fn a_file_replaced_by_one_dated_before_it_comes_back_from_the_snapshot_tha
     let at = Some(now - TimeDelta::days(3));
     let new = restored(backup.remote().await, &before, at).await;
     before.assert_restored_in(&new.contents, "before the replacement");
+}
+
+#[tokio::test]
+async fn a_file_replaced_by_one_dated_between_it_and_the_snapshot_comes_back_as_it_was() {
+    let (library, backup) = copied(123).await;
+    let now = Utc::now();
+    let path = library.series[0].folder.join("notes");
+    write(&path, b"first");
+    set_modified(&path, (now - TimeDelta::days(5)).into());
+    backup.date_last_snapshot(now - TimeDelta::days(4));
+    library.main.copy().await;
+    let before = library.main.contents();
+
+    write(&path, b"second");
+    set_modified(&path, (now - TimeDelta::days(1)).into());
+    library.main.copy().await;
+    let after = library.main.contents();
+    backup.assert_holds(&after);
+
+    let new = restored(backup.remote().await, &before, None).await;
+    before.assert_restored_as(&new.contents, "before the replacement");
+    backup.date_last_snapshot(now - TimeDelta::hours(2));
+    library.main.copy().await;
+    let new = restored(backup.remote().await, &after, None).await;
+    after.assert_restored_as(&new.contents, "after the replacement");
 }
 
 async fn wait_for_the_copy(main: &Main) {

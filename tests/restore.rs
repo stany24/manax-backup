@@ -66,6 +66,17 @@ impl Backup {
     }
 
     fn keep(&self, save_point: Option<i64>, path: &str, content: &[u8], modified: DateTime<Utc>) {
+        self.keep_changed(save_point, path, content, modified, None);
+    }
+
+    fn keep_changed(
+        &self,
+        save_point: Option<i64>,
+        path: &str,
+        content: &[u8],
+        modified: DateTime<Utc>,
+        changed: Option<DateTime<Utc>>,
+    ) {
         let sha256 = hex(&Sha256::digest(content));
         fs::write(self.store.partial(&sha256), content).unwrap();
         let file = HeldFileDto {
@@ -77,7 +88,7 @@ impl Backup {
             modified,
             sha256,
         };
-        self.store.keep_file(&file).unwrap();
+        self.store.keep_file(&file, changed).unwrap();
     }
 
     /// A database with the given save points, as taken at `taken`.
@@ -538,6 +549,48 @@ async fn a_snapshot_takes_the_oldest_version_and_allows_for_the_clocks() {
         .collect();
     let sha256 = |content: &[u8]| hex(&Sha256::digest(content));
     assert_eq!(chosen, [("late", sha256(b"first")), ("within", sha256(b"gone"))]);
+}
+
+#[tokio::test]
+async fn a_snapshot_takes_the_version_put_there_last_whatever_the_modified_dates() {
+    let backup = Backup::start().await;
+    let taken = Utc::now() - TimeDelta::days(1);
+    let hours = |hours: i64| taken + TimeDelta::hours(hours);
+    // Each version: content, modified date and date it was put there, in hours from the snapshot.
+    type Versions = &'static [(&'static [u8], i64, Option<i64>)];
+    let cases: [(&str, Versions, &[u8]); 9] = [
+        ("dated between", &[(b"1", -9, Some(-9)), (b"2", -5, Some(2))], b"1"),
+        ("dated before", &[(b"1", -5, Some(-5)), (b"2", -9, Some(-2))], b"2"),
+        ("dated ahead", &[(b"1", 99, Some(-5)), (b"2", 98, Some(-2))], b"2"),
+        (
+            "touched since",
+            &[(b"1", -9, Some(-9)), (b"2", -5, Some(-5)), (b"2", 3, Some(3))],
+            b"2",
+        ),
+        (
+            "nothing after",
+            &[(b"1", -9, Some(-9)), (b"2", -8, Some(2)), (b"3", -7, None)],
+            b"1",
+        ),
+        // From before the dates were told.
+        ("not told first", &[(b"1", -9, None), (b"2", -5, Some(2))], b"1"),
+        ("not told", &[(b"1", -9, None), (b"2", -5, None)], b"2"),
+        // Moved with its folder, or on a file system without such dates.
+        ("gone back", &[(b"1", -5, Some(-5)), (b"2", -9, Some(-9))], b"1"),
+        ("gone back, later", &[(b"1", -9, Some(-6)), (b"2", -5, Some(-7))], b"2"),
+    ];
+    // Replaced after the snapshot by the clock of this server.
+    *backup.now.lock().unwrap() = hours(4);
+    for (path, versions, _) in cases {
+        for (content, modified, changed) in versions {
+            backup.keep_changed(None, path, content, hours(*modified), changed.map(hours));
+        }
+    }
+    let files = backup.store.files_at(taken).unwrap();
+    for (path, _, expected) in cases {
+        let chosen = files.iter().find(|file| file.file.name.path == path).unwrap();
+        assert_eq!(chosen.file.sha256, hex(&Sha256::digest(expected)), "{path}");
+    }
 }
 
 /// A server naming one snapshot, and sending `database` whole whatever is asked.

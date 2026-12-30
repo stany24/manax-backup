@@ -4,12 +4,13 @@
 //! - `deleted/{when}/…` what was deleted or replaced, laid out as in `files/`, one file to each `{when}`;
 //! - `snapshots/{taken}.db` the database snapshots;
 //! - `partial/{sha256}` the sends that did not end;
-//! - `backup.db` the size, date and hash of each file held, so that the inventory reads none.
+//! - `backup.db` the size, dates and hash of each file held, so that the inventory reads none, and when each deleted one
+//!   had been put there.
 //!
 //! The index is written after the file: a stop in between leaves it behind, and the main server sends again.
 //! Every call blocks: run it on the blocking pool.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -43,6 +44,14 @@ diesel::table! {
         size -> BigInt,
         modified -> Text,
         sha256 -> Text,
+        changed -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
+    deleted (moved) {
+        moved -> Text,
+        changed -> Text,
     }
 }
 
@@ -183,8 +192,8 @@ impl Store {
     }
 
     /// Moves a verified send to its place, and what it replaces to `deleted`. `file.name` must have passed
-    /// [`is_allowed`].
-    pub fn keep_file(&self, file: &HeldFileDto) -> Result<(), StoreError> {
+    /// [`is_allowed`]. `changed` is when the main server saw it put there.
+    pub fn keep_file(&self, file: &HeldFileDto, changed: Option<DateTime<Utc>>) -> Result<(), StoreError> {
         let mut index = lock(&self.index);
         let partial = self.partial(&file.sha256);
         // The date stays with the file once it is out of the index.
@@ -193,12 +202,21 @@ impl Store {
             .open(&partial)?
             .set_modified(SystemTime::from(file.modified))?;
         let row = files::table.find((file.name.save_point.unwrap_or(DATA), &file.name.path));
-        let held: Option<String> = row.select(files::sha256).first(&mut *index).optional()?;
+        let held: Option<(String, Option<String>)> = row
+            .select((files::sha256, files::changed))
+            .first(&mut *index)
+            .optional()?;
         let path = self.file_path(&file.name);
-        if held.as_ref() != Some(&file.sha256) && path.is_file() {
-            // Out of the index first: a stop before the new file is in place makes the main server send again.
-            diesel::delete(row).execute(&mut *index)?;
-            self.set_aside(&file.name)?;
+        let mut changed = changed.map(timestamp);
+        match held {
+            // Only its date is new: the content has been there since.
+            Some((sha256, since)) if sha256 == file.sha256 => changed = since,
+            held if path.is_file() => {
+                // Out of the index first: a stop before the new file is in place makes the main server send again.
+                diesel::delete(row).execute(&mut *index)?;
+                self.set_aside(&mut index, &file.name, held.and_then(|(_, since)| since))?;
+            }
+            _ => {}
         }
         move_into(&partial, &path)?;
         diesel::replace_into(files::table)
@@ -208,6 +226,7 @@ impl Store {
                 files::size.eq(file.size as i64),
                 files::modified.eq(timestamp(file.modified)),
                 files::sha256.eq(&file.sha256),
+                files::changed.eq(changed),
             ))
             .execute(&mut *index)?;
         Ok(())
@@ -246,16 +265,37 @@ impl Store {
     /// The files as they were at `taken`, for a restore of the snapshot of that date: of each name, one version among the
     /// one held and those deleted or replaced since (see [`version_at`]).
     pub fn files_at(&self, taken: DateTime<Utc>) -> Result<Vec<RestoreFileDto>, StoreError> {
-        let mut versions: BTreeMap<(Option<i64>, String), Vec<RestoreFileDto>> = BTreeMap::new();
+        let mut versions: BTreeMap<(Option<i64>, String), Vec<Version>> = BTreeMap::new();
         {
             // Nothing moves while both are listed.
-            let held = self.inventory_of(&mut lock(&self.index))?.files;
+            let mut index = lock(&self.index);
             let mut deleted = self.deleted_since(taken - CLOCK_SKEW)?;
             deleted.sort_by_key(|file| file.deleted);
+            let mut deleted_changed: HashMap<String, String> = deleted::table
+                .select((deleted::moved, deleted::changed))
+                .load(&mut *index)?
+                .into_iter()
+                .collect();
+            let mut held_changed: HashMap<(i64, String), String> = files::table
+                .filter(files::changed.is_not_null())
+                .select((files::save_point, files::path, files::changed.assume_not_null()))
+                .load::<(i64, String, String)>(&mut *index)?
+                .into_iter()
+                .map(|(save_point, path, changed)| ((save_point, path), changed))
+                .collect();
+            let held = self.inventory_of(&mut index)?.files;
             let held = held.into_iter().map(|file| RestoreFileDto { file, deleted: None });
-            for version in deleted.into_iter().chain(held) {
-                let name = (version.file.name.save_point, version.file.name.path.clone());
-                versions.entry(name).or_default().push(version);
+            for file in deleted.into_iter().chain(held) {
+                let FileNameDto { save_point, path } = file.file.name.clone();
+                let changed = match file.deleted {
+                    Some(when) => deleted_changed.remove(&timestamp(when)),
+                    None => held_changed.remove(&(save_point.unwrap_or(DATA), path.clone())),
+                };
+                let changed = changed.map(|date| date::parse(&date)).transpose()?;
+                versions
+                    .entry((save_point, path))
+                    .or_default()
+                    .push(Version { file, changed });
             }
         }
         let mut chosen: BTreeMap<_, _> = versions
@@ -265,7 +305,7 @@ impl Store {
         drop_clashes(&mut chosen, taken);
         chosen
             .into_values()
-            .map(|mut chosen| {
+            .map(|Version { file: mut chosen, .. }| {
                 // The index keeps no hash of what is deleted: only what is chosen is read.
                 if let Some(when) = chosen.deleted {
                     chosen.file.sha256 = hash_file(&self.deleted_path(&chosen.file.name, when))?;
@@ -332,11 +372,11 @@ impl Store {
     pub fn remove(&self, name: &FileNameDto) -> Result<(), StoreError> {
         let mut index = lock(&self.index);
         let row = files::table.find((name.save_point.unwrap_or(DATA), &name.path));
-        if diesel::delete(row).execute(&mut *index)? == 0 {
-            return Ok(());
-        }
+        let held: Option<Option<String>> = row.select(files::changed).first(&mut *index).optional()?;
+        let Some(changed) = held else { return Ok(()) };
+        diesel::delete(row).execute(&mut *index)?;
         if self.file_path(name).is_file() {
-            self.set_aside(name)?;
+            self.set_aside(&mut index, name, changed)?;
         }
         let path = self.file_path(name);
         let area = self.area(name.save_point);
@@ -349,8 +389,13 @@ impl Store {
         Ok(())
     }
 
-    /// Moves a file of the mirror to `deleted`, under a date of its own. The index must be locked.
-    fn set_aside(&self, name: &FileNameDto) -> io::Result<()> {
+    /// Moves a file of the mirror to `deleted`, under a date of its own. `changed` is that of its row in the index.
+    fn set_aside(
+        &self,
+        index: &mut SqliteConnection,
+        name: &FileNameDto,
+        changed: Option<String>,
+    ) -> Result<(), StoreError> {
         let deleted = self.folder.join("deleted");
         let mut when = (self.clock)();
         let mut folder = deleted.join(when.format(STAMP).to_string());
@@ -360,7 +405,16 @@ impl Store {
         }
         let mut to = folder.join(area_name(name.save_point));
         to.extend(name.path.split('/'));
-        move_into(&self.file_path(name), &to)
+        // One left by a stop before the move is of no file.
+        let row = deleted::table.find(timestamp(when));
+        diesel::delete(row).execute(index)?;
+        if let Some(changed) = changed {
+            diesel::insert_into(deleted::table)
+                .values((deleted::moved.eq(timestamp(when)), deleted::changed.eq(changed)))
+                .execute(index)?;
+        }
+        move_into(&self.file_path(name), &to)?;
+        Ok(())
     }
 
     /// Drops what the retention no longer keeps: deleted files older than it, and snapshots, of which all are kept for
@@ -381,6 +435,9 @@ impl Store {
             if when.is_some_and(|when| is_expired(when.and_utc())) {
                 fs::remove_dir_all(entry.path())?;
             }
+        }
+        if let Some(oldest) = oldest {
+            diesel::delete(deleted::table.filter(deleted::moved.lt(timestamp(oldest)))).execute(&mut *index)?;
         }
 
         let newest_first: Vec<String> = snapshots::table
@@ -410,6 +467,13 @@ impl Store {
 
     fn inventory_of(&self, index: &mut SqliteConnection) -> Result<InventoryDto, StoreError> {
         let files = files::table
+            .select((
+                files::save_point,
+                files::path,
+                files::size,
+                files::modified,
+                files::sha256,
+            ))
             .order((files::save_point, files::path))
             .load::<(i64, String, i64, String, String)>(index)?
             .into_iter()
@@ -457,48 +521,71 @@ impl Store {
     }
 }
 
-/// Of the versions of a name, oldest first, the one there was at `taken`. The oldest was still held then, but may have
-/// been replaced on the main server just before, and here just after: a later one is taken when its date tells so, being
-/// after that of the one it replaced and not after `taken`. A date that goes back (a file copied with its own) tells
-/// nothing of when it was put there.
-fn version_at(versions: Vec<RestoreFileDto>, taken: DateTime<Utc>) -> RestoreFileDto {
-    versions
-        .into_iter()
-        .reduce(|chosen, next| {
-            let is_later = next.file.modified > chosen.file.modified || !is_held_at(&chosen, taken);
-            if next.file.modified <= taken && is_later {
-                next
-            } else {
-                chosen
+/// A version of a file, held or deleted.
+struct Version {
+    file: RestoreFileDto,
+    /// When the main server saw it put there, none when it did not tell.
+    changed: Option<DateTime<Utc>>,
+}
+
+/// Of the versions of a name, oldest first, the one there was at `taken`: the last put there by then. The oldest was
+/// still held then, or replaced just before on the main server and just after here.
+///
+/// A version that does not tell when it was put there is judged by its modified date: taken when it is after that of the
+/// one it replaced and not after `taken`. A date that goes back (a file copied with its own) tells nothing.
+fn version_at(versions: Vec<Version>, taken: DateTime<Utc>) -> Version {
+    let mut versions = versions.into_iter();
+    let mut chosen = versions.next().expect("a name has a version");
+    let mut last_changed = chosen.changed;
+    for next in versions {
+        // Not after that of the version it replaced: it came with its folder, or its file system keeps no such date.
+        let changed = next.changed.filter(|date| last_changed.is_none_or(|last| *date > last));
+        let was_there = match changed {
+            // So were all that follow.
+            Some(changed) if changed > taken => break,
+            Some(_) => true,
+            None => {
+                let (before, after) = (chosen.file.file.modified, next.file.file.modified);
+                after <= taken && (after > before || !is_held_at(&chosen, taken))
             }
-        })
-        .expect("a name has a version")
+        };
+        last_changed = changed.or(last_changed);
+        if was_there {
+            chosen = next;
+        }
+    }
+    chosen
 }
 
 /// Whether the version was neither deleted nor replaced yet at `taken`, the clocks taken for equal.
-fn is_held_at(version: &RestoreFileDto, taken: DateTime<Utc>) -> bool {
-    version.deleted.is_none_or(|when| when > taken)
+fn is_held_at(version: &Version, taken: DateTime<Utc>) -> bool {
+    version.file.deleted.is_none_or(|when| when > taken)
 }
 
 /// A name may be of a file at one time and of a folder at another, and only one of them can be restored: the likelier to
 /// have been there at `taken`.
-fn drop_clashes(chosen: &mut BTreeMap<(Option<i64>, String), RestoreFileDto>, taken: DateTime<Utc>) {
+fn drop_clashes(chosen: &mut BTreeMap<(Option<i64>, String), Version>, taken: DateTime<Utc>) {
     // The higher, the likelier: of those dated before, the last; of those dated after, the first.
-    let likelihood = |version: &RestoreFileDto| {
-        let since = version.file.modified - taken;
+    let likelihood = |version: &Version, date: DateTime<Utc>, is_held: bool| {
+        let since = date - taken;
         let is_before = since <= TimeDelta::zero();
         (
             is_before,
-            is_held_at(version, taken),
+            is_held && is_held_at(version, taken),
             if is_before { since } else { -since },
         )
+    };
+    let is_likelier = |file: &Version, inside: &Version| match (file.changed, inside.changed) {
+        // By one clock, that of the main server.
+        (Some(one), Some(other)) => likelihood(file, one, false) >= likelihood(inside, other, false),
+        _ => likelihood(file, file.file.file.modified, true) >= likelihood(inside, inside.file.file.modified, true),
     };
     let mut dropped = HashSet::new();
     for ((save_point, path), inside) in &*chosen {
         for (end, _) in path.match_indices('/') {
             let name = (*save_point, path[..end].to_owned());
             if let Some(file) = chosen.get(&name) {
-                dropped.insert(if likelihood(file) >= likelihood(inside) {
+                dropped.insert(if is_likelier(file, inside) {
                     (*save_point, path.clone())
                 } else {
                     name

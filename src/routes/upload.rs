@@ -30,6 +30,7 @@ pub(super) async fn file(
         modified: query.modified,
         sha256: query.sha256,
     };
+    let changed = query.changed;
     let path = LogName::path(file.name.path.clone());
     receive(
         app.store,
@@ -37,7 +38,7 @@ pub(super) async fn file(
         file.size,
         query.offset,
         body,
-        move |store| store.keep_file(&file),
+        move |store| store.keep_file(&file, changed),
     )
     .await?;
     tracing::info!(%path, "file received");
