@@ -4,10 +4,9 @@ name: Test
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
-  # Run again by the release builds, which wait for it.
+  # The tests of a tag: run by the release builds, which wait for them.
   workflow_call:
 
 concurrency:
@@ -58,6 +57,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: manax-backup
+          # Crates built before a failure are kept. Only main saves: another ref cannot read the cache of a tag.
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - name: Format
         working-directory: manax-backup
