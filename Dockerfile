@@ -7,7 +7,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends libsqlite3-dev
 WORKDIR /src
 COPY --from=library Cargo.toml /src/manax-library/
 COPY --from=library src /src/manax-library/src
-COPY --from=library sources /src/manax-library/sources
 # A test dependency, not built here, but Cargo reads its manifest and asks for its targets: empty stand-ins.
 COPY --from=server Cargo.toml /src/manax-server/
 COPY Cargo.toml Cargo.lock /src/manax-backup/
